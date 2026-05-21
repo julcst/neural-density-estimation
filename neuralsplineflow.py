@@ -15,6 +15,15 @@ from PIL import Image
 import requests
 from io import BytesIO
 
+if torch.backends.mps.is_available():
+    device = torch.device("mps")
+elif torch.cuda.is_available():
+    device = torch.device("cuda")
+else:
+    device = torch.device("cpu")
+
+print(f"Using device: {device}")
+
 # =====================================================================
 # 1. Core Transformations
 # =====================================================================
@@ -197,12 +206,15 @@ class NormalizingFlow(nn.Module):
 # =====================================================================
 
 
-def generate_bimodal_data(n_samples):
+def generate_bimodal_data(n_samples, device):
     tensors = [
-        torch.randn(n_samples, 2) * 0.35 + torch.tensor([-1.2, -1.2]),
-        torch.randn(n_samples, 2) * torch.tensor([0.4, 0.1]) + torch.tensor([1.2, 1.2]),
-        torch.tensor([[-0.2, -0.2]])
-        + torch.rand(n_samples)[:, None] * torch.tensor([0.5, 0.3])[None, :],
+        torch.randn(n_samples, 2, device=device) * 0.35
+        + torch.tensor([-1.2, -1.2], device=device),
+        torch.randn(n_samples, 2, device=device) * torch.tensor([0.4, 0.1], device=device)
+        + torch.tensor([1.2, 1.2], device=device),
+        torch.tensor([[-0.2, -0.2]], device=device)
+        + torch.rand(n_samples, device=device)[:, None]
+        * torch.tensor([0.5, 0.3], device=device)[None, :],
     ]
     samples = torch.cat(tensors)
     return samples[torch.randperm(len(samples))]
@@ -257,9 +269,7 @@ def sample_from_2d_pdf(pdf, num_samples):
     # Find column indices (X) inside those specific rows
     # searchsorted along rows requires a row-by-row approach or explicit trick:
     # Because searchsorted needs a 2D broadcasted query, we can use an item-wise lookup
-    idx_x = torch.zeros(num_samples, dtype=torch.long, device=device)
-    for i in range(num_samples):
-        idx_x[i] = torch.searchsorted(relevant_x_cdfs[i], u_x[i])
+    idx_x = torch.searchsorted(relevant_x_cdfs, u_x.unsqueeze(-1)).squeeze(-1)
     idx_x = torch.clamp(idx_x, 0, W - 1)
 
     # 3. Add uniform noise within the pixel box to make coordinates continuous
@@ -275,12 +285,13 @@ def sample_from_2d_pdf(pdf, num_samples):
     return torch.stack([x_norm, y_norm], dim=1)
 
 
-pdf_grid = load_image_as_pdf("einstein.jpg", resample_size=(200, 200))
+pdf_grid = load_image_as_pdf("einstein.jpg", resample_size=(200, 200)).to(device)
 
 
-def generate_data(num_samples):
-    # return generate_bimodal_data(num_samples)
-    return sample_from_2d_pdf(pdf_grid, num_samples)
+def generate_data(num_samples, device):
+    # return generate_bimodal_data(num_samples, device)
+    pdf = pdf_grid if pdf_grid.device == device else pdf_grid.to(device)
+    return sample_from_2d_pdf(pdf, num_samples)
 
 
 combinations = {
@@ -305,14 +316,14 @@ for name, (arch, trans) in combinations.items():
     for layers in layer_depths:
         model = NormalizingFlow(
             arch, trans, num_layers=layers, hidden_dim=64, num_bins=8
-        )
+        ).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
 
         # Timing start
         start_time = time.time()
 
         for epoch in range(EPOCHS):
-            X_train = generate_data(5000)
+            X_train = generate_data(5000, device)
             optimizer.zero_grad()
             loss = -model.log_prob(X_train).mean()
             loss.backward()
@@ -335,12 +346,12 @@ grid_size = 150
 range_axis = np.linspace(-3, 3, grid_size)
 X_grid, Y_grid = np.meshgrid(range_axis, range_axis)
 xy_grid = np.stack([X_grid.ravel(), Y_grid.ravel()], axis=1)
-xy_tensor = torch.tensor(xy_grid, dtype=torch.float32)
+xy_tensor = torch.tensor(xy_grid, dtype=torch.float32, device=device)
 
 # Create 3 rows (for 1, 2, 4 layers) and 4 columns (for model architectures)
 fig, axes = plt.subplots(len(layer_depths), len(combinations), figsize=(18, 13))
 
-X_ref = generate_data(100)  # Subtle reference points
+X_ref = generate_data(100, device)  # Subtle reference points
 
 for row_idx, layers in enumerate(layer_depths):
     for col_idx, name in enumerate(combinations.keys()):
@@ -351,11 +362,18 @@ for row_idx, layers in enumerate(layer_depths):
             pdf_2d = (
                 torch.exp(model.log_prob(xy_tensor))
                 .reshape(grid_size, grid_size)
+                .cpu()
                 .numpy()
             )
 
         contour = ax.contourf(X_grid, Y_grid, pdf_2d, levels=30, cmap="viridis")
-        ax.scatter(X_ref[:, 0], X_ref[:, 1], color="white", s=2, alpha=0.2)
+        ax.scatter(
+            X_ref[:, 0].cpu(),
+            X_ref[:, 1].cpu(),
+            color="white",
+            s=2,
+            alpha=0.2,
+        )
 
         # Label rows and columns elegantly
         if row_idx == 0:
