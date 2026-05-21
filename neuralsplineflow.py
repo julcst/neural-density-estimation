@@ -304,14 +304,19 @@ combinations = {
 
 layer_depths = [1, 2, 4]
 results = {}
-EPOCHS = 300
+EPOCHS = 200
+TRAIN_SAMPLES = 2048
+VAL_SAMPLES = 512
+X_val = generate_data(VAL_SAMPLES, device)
 
 # =====================================================================
 # 4. Modified Training Loop with Timing
 # =====================================================================
 
-print(f"{'Configuration':<25} | {'Layers':<6} | {'Time (s)':<8} | {'Final NLL':<9}")
-print("-" * 57)
+print(
+    f"{'Configuration':<25} | {'Layers':<6} | {'Time (s)':<8} | {'Train NLL':<10} | {'Val NLL':<9}"
+)
+print("-" * 80)
 
 for name, (arch, trans) in combinations.items():
     for layers in layer_depths:
@@ -323,24 +328,85 @@ for name, (arch, trans) in combinations.items():
         # Timing start
         start_time = time.time()
 
+        train_losses = []
+        val_losses = []
+
         for epoch in range(EPOCHS):
-            X_train = generate_data(5000, device)
+            X_train = generate_data(TRAIN_SAMPLES, device)
             optimizer.zero_grad()
-            loss = -model.log_prob(X_train).mean()
-            loss.backward()
+            train_loss = -model.log_prob(X_train).mean()
+            train_loss.backward()
             optimizer.step()
+
+            with torch.no_grad():
+                val_loss = -model.log_prob(X_val).mean()
+
+            train_losses.append(train_loss.item())
+            val_losses.append(val_loss.item())
 
         end_time = time.time()
         elapsed = end_time - start_time
 
         # Save results
-        results[(name, layers)] = (model, loss.item(), elapsed)
+        results[(name, layers)] = (
+            model,
+            train_losses[-1],
+            val_losses[-1],
+            elapsed,
+            train_losses,
+            val_losses,
+        )
 
-        print(f"{name:<25} | {layers:<6d} | {elapsed:<8.2f} | {loss.item():.4f}")
+        print(
+            f"{name:<25} | {layers:<6d} | {elapsed:<8.2f} | {train_losses[-1]:<10.4f} | {val_losses[-1]:.4f}"
+        )
 
 
 # =====================================================================
-# 5. Grid Evaluation & Matrix Visualization (3 x 4)
+# 5. Loss History Visualization
+# =====================================================================
+
+fig_loss, axes_loss = plt.subplots(
+    len(layer_depths), len(combinations), figsize=(18, 10), sharex=True
+)
+
+for row_idx, layers in enumerate(layer_depths):
+    for col_idx, name in enumerate(combinations.keys()):
+        ax = axes_loss[row_idx, col_idx]
+        _, _, _, _, train_hist, val_hist = results[(name, layers)]
+
+        ax.plot(train_hist, label="train", linewidth=1.2)
+        ax.plot(val_hist, label="val", linewidth=1.2)
+        ax.grid(alpha=0.3, linewidth=0.5)
+
+        if row_idx == 0:
+            ax.set_title(name, fontsize=12, pad=10, fontweight="bold")
+        if col_idx == 0:
+            ax.set_ylabel(f"{layers} Layer(s)\nNLL", fontsize=10)
+        else:
+            ax.set_ylabel("")
+
+        if row_idx == len(layer_depths) - 1:
+            ax.set_xlabel("Epoch", fontsize=10)
+        else:
+            ax.set_xlabel("")
+
+        if row_idx == 0 and col_idx == 0:
+            ax.legend(fontsize=8, loc="upper right")
+
+plt.suptitle(
+    f"Training vs Validation NLL per Epoch ({EPOCHS} Epochs)",
+    fontsize=16,
+    y=0.98,
+    fontweight="bold",
+)
+plt.tight_layout()
+plt.savefig("loss_history_grid.pdf")
+# plt.show()
+
+
+# =====================================================================
+# 6. Grid Evaluation & Matrix Visualization (3 x 4)
 # =====================================================================
 
 grid_size = 150
@@ -357,7 +423,7 @@ X_ref = generate_data(100, device)  # Subtle reference points
 for row_idx, layers in enumerate(layer_depths):
     for col_idx, name in enumerate(combinations.keys()):
         ax = axes[row_idx, col_idx]
-        model, loss, elapsed_time = results[(name, layers)]
+        model, train_loss, val_loss, elapsed_time, _, _ = results[(name, layers)]
 
         with torch.no_grad():
             pdf_2d = (
@@ -393,7 +459,7 @@ for row_idx, layers in enumerate(layer_depths):
         ax.text(
             0.05,
             0.05,
-            f"Time: {elapsed_time:.2f}s, NLL: {loss:.4f}",
+            f"Time: {elapsed_time:.2f}s, Train: {train_loss:.4f}, Val: {val_loss:.4f}",
             color="white",
             transform=ax.transAxes,
             fontsize=9,
@@ -411,4 +477,4 @@ plt.suptitle(
 )
 plt.tight_layout()
 plt.savefig("flow_comparison_with_timings.pdf")
-plt.show()
+# plt.show()
