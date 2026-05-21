@@ -310,12 +310,13 @@ for name, (arch, trans) in combinations.items():
             arch, trans, num_layers=layers, hidden_dim=64, num_bins=8
         )
         optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
+        
+        X_train = generate_data()
 
         # Timing start
         start_time = time.time()
 
         for epoch in range(EPOCHS):
-            X_train = generate_data()
             optimizer.zero_grad()
             loss = -model.log_prob(X_train).mean()
             loss.backward()
