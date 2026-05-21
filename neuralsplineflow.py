@@ -197,11 +197,12 @@ class NormalizingFlow(nn.Module):
 # =====================================================================
 
 
-def generate_bimodal_data(n_samples=3000):
+def generate_bimodal_data(n_samples):
     tensors = [
         torch.randn(n_samples, 2) * 0.35 + torch.tensor([-1.2, -1.2]),
         torch.randn(n_samples, 2) * torch.tensor([0.4, 0.1]) + torch.tensor([1.2, 1.2]),
-        # torch.tensor([[-0.2, -0.2]]) + torch.rand(n_samples)[:, None] * torch.tensor([0.5, 0.3])[None, :],
+        torch.tensor([[-0.2, -0.2]])
+        + torch.rand(n_samples)[:, None] * torch.tensor([0.5, 0.3])[None, :],
     ]
     samples = torch.cat(tensors)
     return samples[torch.randperm(len(samples))]
@@ -217,11 +218,7 @@ def load_image_as_pdf(image_path_or_url, resample_size=(256, 256)):
 
     # Convert to grayscale, resize for speed, and turn into a numpy array
     img = img.convert("L").resize(resample_size)
-    img_array = np.array(img, dtype=np.float32)
-
-    # Invert so bright pixels represent high density area
-    # (Remove '255.0 -' if your target image has a black background)
-    pdf = 255.0 - img_array
+    pdf = np.array(img, dtype=np.float32)
 
     # Add a tiny epsilon to prevent division by zero in pure black areas
     pdf += 1e-5
@@ -231,7 +228,7 @@ def load_image_as_pdf(image_path_or_url, resample_size=(256, 256)):
     return torch.tensor(pdf)
 
 
-def sample_from_2d_pdf(pdf, num_samples=5000):
+def sample_from_2d_pdf(pdf, num_samples):
     """Samples continuous coordinates (x, y) from a 2D PDF grid using Inverse CDF."""
     H, W = pdf.shape
     device = pdf.device
@@ -281,7 +278,7 @@ def sample_from_2d_pdf(pdf, num_samples=5000):
 pdf_grid = load_image_as_pdf("einstein.jpg", resample_size=(200, 200))
 
 
-def generate_data(num_samples=15000):
+def generate_data(num_samples):
     # return generate_bimodal_data(num_samples)
     return sample_from_2d_pdf(pdf_grid, num_samples)
 
@@ -302,7 +299,7 @@ EPOCHS = 300
 # =====================================================================
 
 print(f"{'Configuration':<25} | {'Layers':<6} | {'Time (s)':<8} | {'Final NLL':<9}")
-print("-" * 56)
+print("-" * 57)
 
 for name, (arch, trans) in combinations.items():
     for layers in layer_depths:
@@ -310,13 +307,12 @@ for name, (arch, trans) in combinations.items():
             arch, trans, num_layers=layers, hidden_dim=64, num_bins=8
         )
         optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
-        
-        X_train = generate_data()
 
         # Timing start
         start_time = time.time()
 
         for epoch in range(EPOCHS):
+            X_train = generate_data(5000)
             optimizer.zero_grad()
             loss = -model.log_prob(X_train).mean()
             loss.backward()
@@ -344,7 +340,7 @@ xy_tensor = torch.tensor(xy_grid, dtype=torch.float32)
 # Create 3 rows (for 1, 2, 4 layers) and 4 columns (for model architectures)
 fig, axes = plt.subplots(len(layer_depths), len(combinations), figsize=(18, 13))
 
-X_ref = generate_data(40)  # Subtle reference points
+X_ref = generate_data(100)  # Subtle reference points
 
 for row_idx, layers in enumerate(layer_depths):
     for col_idx, name in enumerate(combinations.keys()):
