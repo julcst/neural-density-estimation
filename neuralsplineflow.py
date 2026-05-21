@@ -210,7 +210,8 @@ def generate_bimodal_data(n_samples, device):
     tensors = [
         torch.randn(n_samples, 2, device=device) * 0.35
         + torch.tensor([-1.2, -1.2], device=device),
-        torch.randn(n_samples, 2, device=device) * torch.tensor([0.4, 0.1], device=device)
+        torch.randn(n_samples, 2, device=device)
+        * torch.tensor([0.4, 0.1], device=device)
         + torch.tensor([1.2, 1.2], device=device),
         torch.tensor([[-0.2, -0.2]], device=device)
         + torch.rand(n_samples, device=device)[:, None]
