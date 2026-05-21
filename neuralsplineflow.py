@@ -2,7 +2,7 @@
 #
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "torch", "matplotlib"]
+# dependencies = ["numpy", "torch", "matplotlib", "pillow", "requests"]
 # ///
 
 import torch
@@ -10,22 +10,18 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 import matplotlib.pyplot as plt
+import time
+from PIL import Image
+import requests
+from io import BytesIO
 
 # =====================================================================
-# 1. Core Rational-Quadratic Spline Implementation
+# 1. Core Transformations
 # =====================================================================
 
 
 def rqs_1d(x, w, h, d, B=3.0):
-    """
-    Applies a 1D Rational-Quadratic Spline transformation to inputs x.
-    Inputs outside [-B, B] are treated as identity mappings.
-
-    x: (N,) input values
-    w: (N, K) unnormalized bin widths
-    h: (N, K) unnormalized bin heights
-    d: (N, K-1) unnormalized internal derivatives
-    """
+    """1D Rational-Quadratic Spline transformation."""
     inside_mask = (x >= -B) & (x <= B)
     y = x.clone()
     log_det = torch.zeros_like(x)
@@ -33,13 +29,11 @@ def rqs_1d(x, w, h, d, B=3.0):
     if not inside_mask.any():
         return y, log_det
 
-    # Filter only elements inside the bounding box [-B, B]
     xs = x[inside_mask]
     ws = F.softmax(w[inside_mask], dim=-1) * (2 * B)
     hs = F.softmax(h[inside_mask], dim=-1) * (2 * B)
-    ds = F.softplus(d[inside_mask]) + 1e-4  # Ensure positive derivatives
+    ds = F.softplus(d[inside_mask]) + 1e-4
 
-    # Pad boundary derivatives with 1 to seamlessly match identity mapping outside [-B, B]
     ds_padded = torch.cat(
         [
             torch.ones(ds.shape[0], 1, device=x.device),
@@ -49,17 +43,14 @@ def rqs_1d(x, w, h, d, B=3.0):
         dim=-1,
     )
 
-    # Compute knot locations
     cum_widths = torch.cumsum(ws, dim=-1)
     cum_widths = F.pad(cum_widths, (1, 0), value=0) - B
     cum_heights = torch.cumsum(hs, dim=-1)
     cum_heights = F.pad(cum_heights, (1, 0), value=0) - B
 
-    # Find the correct bin index for each sample
     idx = torch.searchsorted(cum_widths, xs.unsqueeze(-1)).squeeze(-1) - 1
     idx = torch.clamp(idx, 0, ws.shape[-1] - 1)
 
-    # Gather bin boundaries and values
     x_k = torch.gather(cum_widths, 1, idx.unsqueeze(-1)).squeeze(-1)
     x_kp1 = torch.gather(cum_widths, 1, (idx + 1).unsqueeze(-1)).squeeze(-1)
     y_k = torch.gather(cum_heights, 1, idx.unsqueeze(-1)).squeeze(-1)
@@ -67,20 +58,17 @@ def rqs_1d(x, w, h, d, B=3.0):
 
     w_k = x_kp1 - x_k
     h_k = y_kp1 - y_k
-    s_k = h_k / w_k  # Slope of the line connecting knots
+    s_k = h_k / w_k
 
     d_k = torch.gather(ds_padded, 1, idx.unsqueeze(-1)).squeeze(-1)
     d_kp1 = torch.gather(ds_padded, 1, (idx + 1).unsqueeze(-1)).squeeze(-1)
 
-    # Normalize coordinates within the chosen bin
     xi = (xs - x_k) / w_k
 
-    # Evaluate Rational-Quadratic formula
     num = h_k * (s_k * xi**2 + d_k * xi * (1 - xi))
     den = s_k + (d_kp1 + d_k - 2 * s_k) * xi * (1 - xi)
     y[inside_mask] = y_k + num / den
 
-    # Compute analytical derivative log|dy/dx|
     deriv_num = s_k**2 * (d_kp1 * xi**2 + 2 * s_k * xi * (1 - xi) + d_k * (1 - xi) ** 2)
     deriv_den = den**2
     deriv = deriv_num / deriv_den
@@ -90,57 +78,103 @@ def rqs_1d(x, w, h, d, B=3.0):
 
 
 # =====================================================================
-# 2. Coupling Layers & Flow Architecture
+# 2. Unified Flow Architecture
 # =====================================================================
 
 
-class SplineCouplingLayer(nn.Module):
-    def __init__(self, split_dim, hidden_dim=64, num_bins=8, B=3.0):
+class FlowLayer(nn.Module):
+    def __init__(self, arch, trans, cond_dim, hidden_dim=64, num_bins=8, B=3.0):
         super().__init__()
-        self.split_dim = split_dim  # Dimension that stays fixed (0 or 1)
+        self.arch = arch  # 'coupling' or 'autoregressive'
+        self.trans = trans  # 'affine' or 'spline'
+        self.cond_dim = cond_dim
+        self.mod_dim = 1 - cond_dim
         self.num_bins = num_bins
         self.B = B
 
-        # Predicts spline parameters for the modified dimension based on the fixed dimension
+        out_dim = 2 if trans == "affine" else 3 * num_bins - 1
+
         self.nn = nn.Sequential(
             nn.Linear(1, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
-            nn.Linear(hidden_dim, 3 * num_bins - 1),
+            nn.Linear(hidden_dim, out_dim),
         )
 
-    def forward(self, x):
-        x1 = x[:, self.split_dim]
-        x2 = x[:, 1 - self.split_dim]
+        # Initialize to Identity Mapping
+        nn.init.zeros_(self.nn[-1].weight)
+        nn.init.zeros_(self.nn[-1].bias)
 
-        # Predict parameters
-        params = self.nn(x1.unsqueeze(-1))
-        w = params[:, : self.num_bins]
-        h = params[:, self.num_bins : 2 * self.num_bins]
-        d = params[:, 2 * self.num_bins :]
+        if trans == "spline":
+            # softplus(0.5413) approx 1.0 (identity derivative)
+            self.nn[-1].bias.data[2 * num_bins :].fill_(0.5413)
 
-        # Transform x2 conditioned on x1
-        y2, log_det = rqs_1d(x2, w, h, d, B=self.B)
+        # Autoregressive architecture requires unconditional parameters for the 1st dimension
+        if arch == "autoregressive":
+            self.uncond_params = nn.Parameter(torch.zeros(1, out_dim))
+            if trans == "spline":
+                self.uncond_params.data[:, 2 * num_bins :].fill_(0.5413)
 
-        # Reconstruct full 2D vector
-        if self.split_dim == 0:
-            y = torch.stack([x1, y2], dim=1)
+    def apply_trans(self, x, params):
+        if self.trans == "affine":
+            s, t = params[:, 0], params[:, 1]
+            y = x * torch.exp(s) + t
+            return y, s  # log_det is simply s
         else:
-            y = torch.stack([y2, x1], dim=1)
+            w = params[:, : self.num_bins]
+            h = params[:, self.num_bins : 2 * self.num_bins]
+            d = params[:, 2 * self.num_bins :]
+            return rqs_1d(x, w, h, d, B=self.B)
 
-        return y, log_det
+    def forward(self, x):
+        x_cond = x[:, self.cond_dim]
+        x_mod = x[:, self.mod_dim]
+
+        # 1. Evaluate Conditioned Dimension
+        if self.arch == "autoregressive":
+            # Autoregressive flow:
+            # y0 = t(x0 | theta0)
+            # y1 = t(x1 | theta1(x0))
+            # y2 = t(x2 | theta2(x0, x1))
+            # ...
+            # For better parallelization, theta can be computed using MADE-style masking
+            params_cond = self.uncond_params.expand(x.shape[0], -1)
+            y_cond, log_det_cond = self.apply_trans(x_cond, params_cond)
+        else:
+            # Coupling flow:
+            # y0 = x0 (identity)
+            # y1 = t(x1 | theta1(x0))
+            # y2 = t(x2 | theta2(x0))
+            # ...
+            y_cond, log_det_cond = x_cond, torch.zeros_like(x_cond)
+
+        # 2. Evaluate Modified Dimension
+        params_mod = self.nn(x_cond.unsqueeze(-1))
+        y_mod, log_det_mod = self.apply_trans(x_mod, params_mod)
+
+        # 3. Reconstruct
+        y = torch.zeros_like(x)
+        y[:, self.cond_dim] = y_cond
+        y[:, self.mod_dim] = y_mod
+
+        return y, log_det_cond + log_det_mod
 
 
-class NeuralSplineFlow2D(nn.Module):
-    def __init__(self, couplings=4, hidden_dim=64, num_bins=8, B=3.0):
+class NormalizingFlow(nn.Module):
+    def __init__(self, arch, trans, num_layers=4, hidden_dim=64, num_bins=8, B=3.0):
         super().__init__()
         self.layers = nn.ModuleList(
             [
-                SplineCouplingLayer(
-                    split_dim=i % 2, hidden_dim=hidden_dim, num_bins=num_bins, B=B
+                FlowLayer(
+                    arch,
+                    trans,
+                    cond_dim=i % 2,
+                    hidden_dim=hidden_dim,
+                    num_bins=num_bins,
+                    B=B,
                 )
-                for i in range(couplings)
+                for i in range(num_layers)
             ]
         )
 
@@ -154,84 +188,211 @@ class NeuralSplineFlow2D(nn.Module):
 
     def log_prob(self, x):
         z, log_det = self.forward(x)
-        # Standard Normal Prior Density
         log_prior = -0.5 * torch.sum(z**2, dim=-1) - np.log(2 * np.pi)
         return log_prior + log_det
 
 
 # =====================================================================
-# 3. Data Generation & Model Training
+# 3. Data Generation & Setup
 # =====================================================================
 
 
 def generate_bimodal_data(n_samples=3000):
-    """Generates two distinct Gaussian blobs as a target density."""
-    tensors = []
-
-    # Random blobs
-    tensors.append(torch.randn(n_samples, 2) * 0.35 + torch.tensor([-1.2, -1.2]))
-    tensors.append(
-        torch.randn(n_samples, 2) * torch.tensor([0.4, 0.1]) + torch.tensor([1.2, 1.2])
-    )
-    # Random line
-    # tensors.append(torch.tensor([[-0.2, -0.2]]) + torch.rand(n_samples)[:, None] * torch.tensor([0.5, 0.3])[None, :])
-
+    tensors = [
+        torch.randn(n_samples, 2) * 0.35 + torch.tensor([-1.2, -1.2]),
+        torch.randn(n_samples, 2) * torch.tensor([0.4, 0.1]) + torch.tensor([1.2, 1.2]),
+        # torch.tensor([[-0.2, -0.2]]) + torch.rand(n_samples)[:, None] * torch.tensor([0.5, 0.3])[None, :],
+    ]
     samples = torch.cat(tensors)
-    perm = torch.randperm(len(samples))
-    return samples[perm]
+    return samples[torch.randperm(len(samples))]
 
 
-# Training Initialization
-torch.manual_seed(42)
-X_train = generate_bimodal_data()
+def load_image_as_pdf(image_path_or_url, resample_size=(256, 256)):
+    """Loads an image, converts to grayscale, and normalizes it into a 2D PDF."""
+    if image_path_or_url.startswith(("http://", "https://")):
+        response = requests.get(image_path_or_url)
+        img = Image.open(BytesIO(response.content))
+    else:
+        img = Image.open(image_path_or_url)
 
-model = NeuralSplineFlow2D(couplings=2, hidden_dim=64, num_bins=8, B=3.0)
-optimizer = torch.optim.Adam(model.parameters())
+    # Convert to grayscale, resize for speed, and turn into a numpy array
+    img = img.convert("L").resize(resample_size)
+    img_array = np.array(img, dtype=np.float32)
 
-print("Training Neural Spline Flow...")
-for epoch in range(300):
-    X_train = generate_bimodal_data()  # New data each epoch
-    optimizer.zero_grad()
-    loss = -model.log_prob(X_train).mean()
-    loss.backward()
-    optimizer.step()
-    if epoch % 100 == 0:
-        print(f"Epoch {epoch:3d} | Negative Log-Likelihood: {loss.item():.4f}")
+    # Invert so bright pixels represent high density area
+    # (Remove '255.0 -' if your target image has a black background)
+    pdf = 255.0 - img_array
+
+    # Add a tiny epsilon to prevent division by zero in pure black areas
+    pdf += 1e-5
+
+    # Normalize so everything integrates to 1.0
+    pdf /= pdf.sum()
+    return torch.tensor(pdf)
+
+
+def sample_from_2d_pdf(pdf, num_samples=5000):
+    """Samples continuous coordinates (x, y) from a 2D PDF grid using Inverse CDF."""
+    H, W = pdf.shape
+    device = pdf.device
+
+    # 1. Compute Marginal distribution for Y (rows)
+    p_y = pdf.sum(dim=1)  # Shape: (H,)
+    cdf_y = torch.cumsum(p_y, dim=0)  # Shape: (H,)
+
+    # 2. Compute Conditional distributions for X given Y
+    # Divide each row by its sum so every individual row integrates to 1
+    p_x_given_y = pdf / p_y.unsqueeze(1)  # Shape: (H, W)
+    cdf_x_given_y = torch.cumsum(p_x_given_y, dim=1)  # Shape: (H, W)
+
+    # --- Draw Samples ---
+    # Sample uniform random numbers for inverse transform
+    u_y = torch.rand(num_samples, device=device)
+    u_x = torch.rand(num_samples, device=device)
+
+    # Find row indices (Y) where the uniform value falls in the CDF
+    idx_y = torch.searchsorted(cdf_y, u_y)
+    idx_y = torch.clamp(idx_y, 0, H - 1)
+
+    # Gather the specific X-CDFs corresponding to our chosen Y rows
+    relevant_x_cdfs = cdf_x_given_y[idx_y]  # Shape: (num_samples, W)
+
+    # Find column indices (X) inside those specific rows
+    # searchsorted along rows requires a row-by-row approach or explicit trick:
+    # Because searchsorted needs a 2D broadcasted query, we can use an item-wise lookup
+    idx_x = torch.zeros(num_samples, dtype=torch.long, device=device)
+    for i in range(num_samples):
+        idx_x[i] = torch.searchsorted(relevant_x_cdfs[i], u_x[i])
+    idx_x = torch.clamp(idx_x, 0, W - 1)
+
+    # 3. Add uniform noise within the pixel box to make coordinates continuous
+    y_continuous = idx_y.float() + torch.rand(num_samples, device=device)
+    x_continuous = idx_x.float() + torch.rand(num_samples, device=device)
+
+    # Map grid coordinates [0, H] and [0, W] to normalized space e.g. [-3, 3]
+    y_norm = -1.0 * (
+        (y_continuous / H) * 6.0 - 3.0
+    )  # Invert Y so top of image is positive Y
+    x_norm = (x_continuous / W) * 6.0 - 3.0
+
+    return torch.stack([x_norm, y_norm], dim=1)
+
+
+pdf_grid = load_image_as_pdf("einstein.jpg", resample_size=(200, 200))
+
+
+def generate_data(num_samples=15000):
+    # return generate_bimodal_data(num_samples)
+    return sample_from_2d_pdf(pdf_grid, num_samples)
+
+
+combinations = {
+    "Coupling + Affine": ("coupling", "affine"),
+    "Coupling + RQ-NSF": ("coupling", "spline"),
+    "Autoregressive + Affine": ("autoregressive", "affine"),
+    "Autoregressive + RQ-NSF": ("autoregressive", "spline"),
+}
+
+layer_depths = [1, 2, 4]
+results = {}
+EPOCHS = 300
+
+# =====================================================================
+# 4. Modified Training Loop with Timing
+# =====================================================================
+
+print(f"{'Configuration':<25} | {'Layers':<6} | {'Time (s)':<8} | {'Final NLL':<9}")
+print("-" * 56)
+
+for name, (arch, trans) in combinations.items():
+    for layers in layer_depths:
+        model = NormalizingFlow(
+            arch, trans, num_layers=layers, hidden_dim=64, num_bins=8
+        )
+        optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
+
+        # Timing start
+        start_time = time.time()
+
+        for epoch in range(EPOCHS):
+            X_train = generate_data()
+            optimizer.zero_grad()
+            loss = -model.log_prob(X_train).mean()
+            loss.backward()
+            optimizer.step()
+
+        end_time = time.time()
+        elapsed = end_time - start_time
+
+        # Save results
+        results[(name, layers)] = (model, loss.item(), elapsed)
+
+        print(f"{name:<25} | {layers:<6d} | {elapsed:<8.2f} | {loss.item():.4f}")
 
 
 # =====================================================================
-# 4. Grid Evaluation & Visualizations
+# 5. Grid Evaluation & Matrix Visualization (3 x 4)
 # =====================================================================
 
-# Setup evaluation grid
 grid_size = 150
 range_axis = np.linspace(-3, 3, grid_size)
 X_grid, Y_grid = np.meshgrid(range_axis, range_axis)
 xy_grid = np.stack([X_grid.ravel(), Y_grid.ravel()], axis=1)
 xy_tensor = torch.tensor(xy_grid, dtype=torch.float32)
 
-with torch.no_grad():
-    pdf_2d = torch.exp(model.log_prob(xy_tensor)).reshape(grid_size, grid_size).numpy()
+# Create 3 rows (for 1, 2, 4 layers) and 4 columns (for model architectures)
+fig, axes = plt.subplots(len(layer_depths), len(combinations), figsize=(18, 13))
 
-# Plotting
-fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+X_ref = generate_data(40)  # Subtle reference points
 
-# Plot 3: Full 2D PDF Contour Map
-ax = axes[0]
-contour = ax.contourf(X_grid, Y_grid, pdf_2d, levels=30, cmap="viridis")
-ax.scatter(
-    X_train[:50, 0],
-    X_train[:50, 1],
-    color="white",
-    s=3,
-    alpha=0.4,
-    label="True Data (Subset)",
+for row_idx, layers in enumerate(layer_depths):
+    for col_idx, name in enumerate(combinations.keys()):
+        ax = axes[row_idx, col_idx]
+        model, loss, elapsed_time = results[(name, layers)]
+
+        with torch.no_grad():
+            pdf_2d = (
+                torch.exp(model.log_prob(xy_tensor))
+                .reshape(grid_size, grid_size)
+                .numpy()
+            )
+
+        contour = ax.contourf(X_grid, Y_grid, pdf_2d, levels=30, cmap="viridis")
+        ax.scatter(X_ref[:, 0], X_ref[:, 1], color="white", s=2, alpha=0.2)
+
+        # Label rows and columns elegantly
+        if row_idx == 0:
+            ax.set_title(name, fontsize=13, pad=15, fontweight="bold")
+        if col_idx == 0:
+            ax.set_ylabel(f"{layers} Layer(s)\n\nDimension Y", fontsize=11)
+        else:
+            ax.set_ylabel("")
+
+        if row_idx == len(layer_depths) - 1:
+            ax.set_xlabel("Dimension X", fontsize=10)
+        else:
+            ax.set_xlabel("")
+
+        # Display timing info inside each subplot box
+        ax.text(
+            0.05,
+            0.05,
+            f"Time: {elapsed_time:.2f}s, NLL: {loss:.4f}",
+            color="white",
+            transform=ax.transAxes,
+            fontsize=9,
+            bbox=dict(facecolor="black", alpha=0.5, boxstyle="round,pad=0.3"),
+        )
+
+        ax.set_xlim(-3, 3)
+        ax.set_ylim(-3, 3)
+
+plt.suptitle(
+    f"Normalizing Flows: Depth Comparison & Computational Run-times ({EPOCHS} Epochs)",
+    fontsize=16,
+    y=0.98,
+    fontweight="bold",
 )
-ax.set_title("RQ-NSF")
-ax.set_xlabel("Dimension X")
-ax.set_ylabel("Dimension Y")
-ax.legend()
-fig.colorbar(contour, ax=ax, label="Density Valuation")
-
 plt.tight_layout()
+plt.savefig("flow_comparison_with_timings.pdf")
 plt.show()
