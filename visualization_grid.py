@@ -2,7 +2,7 @@
 #
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "torch", "matplotlib", "pillow", "requests"]
+# dependencies = ["numpy", "torch", "matplotlib", "pillow", "requests", "tqdm"]
 # ///
 
 import argparse
@@ -13,6 +13,8 @@ import time
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+
+from tqdm import tqdm
 
 from neuralsplineflow import ImagePdfSampler, NormalizingFlow, get_device, set_seed
 
@@ -95,7 +97,7 @@ def main():
         train_losses = []
         val_losses = []
 
-        for _ in range(final_epochs):
+        for _ in tqdm(range(final_epochs)):
             model.train()
             X_train = sampler.sample(train_samples)
             optimizer.zero_grad()

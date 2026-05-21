@@ -8,6 +8,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
+DEFAULT_MIN_BIN_WIDTH = 1e-3
+DEFAULT_MIN_BIN_HEIGHT = 1e-3
+DEFAULT_MIN_DERIVATIVE = 1e-3
+
 
 def get_device():
     if torch.backends.mps.is_available():
@@ -39,61 +43,188 @@ def build_mlp(input_dim, hidden_dim, out_dim, hidden_layers):
 # =====================================================================
 
 
-def rqs_1d(x, w, h, d, B=3.0):
-    """1D Rational-Quadratic Spline transformation."""
-    inside_mask = (x >= -B) & (x <= B)
-    y = x.clone()
-    log_det = torch.zeros_like(x)
+def _searchsorted(bin_locations, inputs):
+    idx = torch.sum(inputs[..., None] >= bin_locations, dim=-1) - 1
+    return idx.clamp(min=0, max=bin_locations.shape[-1] - 2)
 
-    if not inside_mask.any():
-        return y, log_det
 
-    xs = x[inside_mask]
-    ws = F.softmax(w[inside_mask], dim=-1) * (2 * B)
-    hs = F.softmax(h[inside_mask], dim=-1) * (2 * B)
-    ds = F.softplus(d[inside_mask]) + 1e-4
+def unconstrained_rational_quadratic_spline(
+    inputs,
+    unnormalized_widths,
+    unnormalized_heights,
+    unnormalized_derivatives,
+    inverse=False,
+    tails="linear",
+    tail_bound=1.0,
+    min_bin_width=DEFAULT_MIN_BIN_WIDTH,
+    min_bin_height=DEFAULT_MIN_BIN_HEIGHT,
+    min_derivative=DEFAULT_MIN_DERIVATIVE,
+):
+    inside_interval_mask = (inputs >= -tail_bound) & (inputs <= tail_bound)
+    outside_interval_mask = ~inside_interval_mask
 
-    ds_padded = torch.cat(
-        [
-            torch.ones(ds.shape[0], 1, device=x.device),
-            ds,
-            torch.ones(ds.shape[0], 1, device=x.device),
-        ],
-        dim=-1,
+    outputs = torch.zeros_like(inputs)
+    logabsdet = torch.zeros_like(inputs)
+
+    if tails == "linear":
+        unnormalized_derivatives = F.pad(unnormalized_derivatives, pad=(1, 1))
+        constant = np.log(np.exp(1 - min_derivative) - 1)
+        unnormalized_derivatives[..., 0] = constant
+        unnormalized_derivatives[..., -1] = constant
+
+        outputs[outside_interval_mask] = inputs[outside_interval_mask]
+        logabsdet[outside_interval_mask] = 0
+    else:
+        raise RuntimeError(f"{tails} tails are not implemented.")
+
+    outputs[inside_interval_mask], logabsdet[inside_interval_mask] = (
+        rational_quadratic_spline(
+            inputs=inputs[inside_interval_mask],
+            unnormalized_widths=unnormalized_widths[inside_interval_mask, :],
+            unnormalized_heights=unnormalized_heights[inside_interval_mask, :],
+            unnormalized_derivatives=unnormalized_derivatives[inside_interval_mask, :],
+            inverse=inverse,
+            left=-tail_bound,
+            right=tail_bound,
+            bottom=-tail_bound,
+            top=tail_bound,
+            min_bin_width=min_bin_width,
+            min_bin_height=min_bin_height,
+            min_derivative=min_derivative,
+        )
     )
 
-    cum_widths = torch.cumsum(ws, dim=-1)
-    cum_widths = F.pad(cum_widths, (1, 0), value=0) - B
-    cum_heights = torch.cumsum(hs, dim=-1)
-    cum_heights = F.pad(cum_heights, (1, 0), value=0) - B
+    return outputs, logabsdet
 
-    idx = torch.searchsorted(cum_widths, xs.unsqueeze(-1)).squeeze(-1) - 1
-    idx = torch.clamp(idx, 0, ws.shape[-1] - 1)
 
-    x_k = torch.gather(cum_widths, 1, idx.unsqueeze(-1)).squeeze(-1)
-    x_kp1 = torch.gather(cum_widths, 1, (idx + 1).unsqueeze(-1)).squeeze(-1)
-    y_k = torch.gather(cum_heights, 1, idx.unsqueeze(-1)).squeeze(-1)
-    y_kp1 = torch.gather(cum_heights, 1, (idx + 1).unsqueeze(-1)).squeeze(-1)
+def rational_quadratic_spline(
+    inputs,
+    unnormalized_widths,
+    unnormalized_heights,
+    unnormalized_derivatives,
+    inverse=False,
+    left=0.0,
+    right=1.0,
+    bottom=0.0,
+    top=1.0,
+    min_bin_width=DEFAULT_MIN_BIN_WIDTH,
+    min_bin_height=DEFAULT_MIN_BIN_HEIGHT,
+    min_derivative=DEFAULT_MIN_DERIVATIVE,
+):
+    if torch.min(inputs) < left or torch.max(inputs) > right:
+        raise ValueError("Inputs outside spline domain")
 
-    w_k = x_kp1 - x_k
-    h_k = y_kp1 - y_k
-    s_k = h_k / w_k
+    num_bins = unnormalized_widths.shape[-1]
 
-    d_k = torch.gather(ds_padded, 1, idx.unsqueeze(-1)).squeeze(-1)
-    d_kp1 = torch.gather(ds_padded, 1, (idx + 1).unsqueeze(-1)).squeeze(-1)
+    if min_bin_width * num_bins > 1.0:
+        raise ValueError("Minimal bin width too large for the number of bins")
+    if min_bin_height * num_bins > 1.0:
+        raise ValueError("Minimal bin height too large for the number of bins")
 
-    xi = (xs - x_k) / w_k
+    widths = F.softmax(unnormalized_widths, dim=-1)
+    widths = min_bin_width + (1 - min_bin_width * num_bins) * widths
+    cumwidths = torch.cumsum(widths, dim=-1)
+    cumwidths = F.pad(cumwidths, pad=(1, 0), mode="constant", value=0.0)
+    cumwidths = (right - left) * cumwidths + left
+    cumwidths[..., 0] = left
+    cumwidths[..., -1] = right
+    widths = cumwidths[..., 1:] - cumwidths[..., :-1]
 
-    num = h_k * (s_k * xi**2 + d_k * xi * (1 - xi))
-    den = s_k + (d_kp1 + d_k - 2 * s_k) * xi * (1 - xi)
-    y[inside_mask] = y_k + num / den
+    derivatives = min_derivative + F.softplus(unnormalized_derivatives)
 
-    deriv_num = s_k**2 * (d_kp1 * xi**2 + 2 * s_k * xi * (1 - xi) + d_k * (1 - xi) ** 2)
-    deriv_den = den**2
-    deriv = deriv_num / deriv_den
+    heights = F.softmax(unnormalized_heights, dim=-1)
+    heights = min_bin_height + (1 - min_bin_height * num_bins) * heights
+    cumheights = torch.cumsum(heights, dim=-1)
+    cumheights = F.pad(cumheights, pad=(1, 0), mode="constant", value=0.0)
+    cumheights = (top - bottom) * cumheights + bottom
+    cumheights[..., 0] = bottom
+    cumheights[..., -1] = top
+    heights = cumheights[..., 1:] - cumheights[..., :-1]
 
-    log_det[inside_mask] = torch.log(deriv)
-    return y, log_det
+    if inverse:
+        bin_idx = _searchsorted(cumheights, inputs)[..., None]
+    else:
+        bin_idx = _searchsorted(cumwidths, inputs)[..., None]
+
+    input_cumwidths = cumwidths.gather(-1, bin_idx)[..., 0]
+    input_bin_widths = widths.gather(-1, bin_idx)[..., 0]
+
+    input_cumheights = cumheights.gather(-1, bin_idx)[..., 0]
+    delta = heights / widths
+    input_delta = delta.gather(-1, bin_idx)[..., 0]
+
+    input_derivatives = derivatives.gather(-1, bin_idx)[..., 0]
+    input_derivatives_plus_one = derivatives[..., 1:].gather(-1, bin_idx)[..., 0]
+
+    input_heights = heights.gather(-1, bin_idx)[..., 0]
+
+    if inverse:
+        a = (
+            (inputs - input_cumheights)
+            * (input_derivatives + input_derivatives_plus_one - 2 * input_delta)
+            + input_heights * (input_delta - input_derivatives)
+        )
+        b = (
+            input_heights * input_derivatives
+            - (inputs - input_cumheights)
+            * (input_derivatives + input_derivatives_plus_one - 2 * input_delta)
+        )
+        c = -input_delta * (inputs - input_cumheights)
+
+        discriminant = b.pow(2) - 4 * a * c
+        root = (2 * c) / (-b - torch.sqrt(discriminant))
+        outputs = root * input_bin_widths + input_cumwidths
+
+        theta_one_minus_theta = root * (1 - root)
+        denominator = input_delta + (
+            (input_derivatives + input_derivatives_plus_one - 2 * input_delta)
+            * theta_one_minus_theta
+        )
+        derivative_numerator = input_delta.pow(2) * (
+            input_derivatives_plus_one * root.pow(2)
+            + 2 * input_delta * theta_one_minus_theta
+            + input_derivatives * (1 - root).pow(2)
+        )
+        logabsdet = torch.log(derivative_numerator) - 2 * torch.log(denominator)
+
+        return outputs, -logabsdet
+
+    theta = (inputs - input_cumwidths) / input_bin_widths
+    theta_one_minus_theta = theta * (1 - theta)
+
+    numerator = input_heights * (
+        input_delta * theta.pow(2) + input_derivatives * theta_one_minus_theta
+    )
+    denominator = input_delta + (
+        (input_derivatives + input_derivatives_plus_one - 2 * input_delta)
+        * theta_one_minus_theta
+    )
+    outputs = input_cumheights + numerator / denominator
+
+    derivative_numerator = input_delta.pow(2) * (
+        input_derivatives_plus_one * theta.pow(2)
+        + 2 * input_delta * theta_one_minus_theta
+        + input_derivatives * (1 - theta).pow(2)
+    )
+    logabsdet = torch.log(derivative_numerator) - 2 * torch.log(denominator)
+
+    return outputs, logabsdet
+
+
+def rqs_1d(x, w, h, d, B=3.0):
+    """1D Rational-Quadratic Spline transformation."""
+    return unconstrained_rational_quadratic_spline(
+        inputs=x,
+        unnormalized_widths=w,
+        unnormalized_heights=h,
+        unnormalized_derivatives=d,
+        inverse=False,
+        tails="linear",
+        tail_bound=B,
+        min_bin_width=DEFAULT_MIN_BIN_WIDTH,
+        min_bin_height=DEFAULT_MIN_BIN_HEIGHT,
+        min_derivative=DEFAULT_MIN_DERIVATIVE,
+    )
 
 
 # =====================================================================

@@ -2,7 +2,7 @@
 #
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "torch", "pillow", "requests"]
+# dependencies = ["numpy", "torch", "pillow", "requests", "tqdm"]
 # ///
 
 import argparse
@@ -14,6 +14,8 @@ import time
 
 import numpy as np
 import torch
+
+from tqdm import tqdm
 
 from neuralsplineflow import ImagePdfSampler, NormalizingFlow, get_device, set_seed
 
@@ -129,7 +131,7 @@ def main():
                 optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
                 model.train()
-                for _ in range(cfg["search_epochs"]):
+                for _ in tqdm(range(cfg["search_epochs"])):
                     X_train = sampler.sample(cfg["search_train_samples"])
                     optimizer.zero_grad()
                     train_loss = -model.log_prob(X_train).mean()
@@ -166,7 +168,7 @@ def main():
             train_losses = []
             val_losses = []
 
-            for _ in range(cfg["final_epochs"]):
+            for _ in tqdm(range(cfg["final_epochs"])):
                 model.train()
                 X_train = sampler.sample(cfg["final_train_samples"])
                 optimizer.zero_grad()
