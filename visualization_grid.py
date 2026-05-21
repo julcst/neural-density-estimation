@@ -52,9 +52,9 @@ def main():
         else tuple(data.get("resample_size", [200, 200]))
     )
 
-    final_epochs = args.epochs or cfg.get("final_epochs", 200)
+    final_epochs = args.epochs or cfg.get("final_epochs", 50)
     train_samples = args.train_samples or cfg.get("final_train_samples", 4096)
-    val_samples = args.val_samples or cfg.get("val_samples", 1024)
+    val_samples = args.val_samples or cfg.get("val_samples", 512)
 
     output_dir = args.output_dir or os.path.dirname(os.path.abspath(args.results))
     os.makedirs(output_dir, exist_ok=True)
@@ -179,7 +179,7 @@ def main():
 
     fig, axes = plt.subplots(len(layer_depths), len(arch_order), figsize=(14, 12))
 
-    X_ref = sampler.sample(100)
+    X_ref = sampler.sample(5000)
 
     for row_idx, layers in enumerate(layer_depths):
         for col_idx, arch in enumerate(arch_order):
