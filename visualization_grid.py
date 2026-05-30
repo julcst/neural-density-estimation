@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from tqdm import tqdm
+from tqdm import trange
 
 from neuralsplineflow import ImagePdfSampler, NormalizingFlow, get_device, set_seed
 
@@ -97,7 +97,7 @@ def main():
         train_losses = []
         val_losses = []
 
-        for _ in tqdm(range(final_epochs)):
+        for _ in (t := trange(final_epochs)):
             model.train()
             X_train = sampler.sample(train_samples)
             optimizer.zero_grad()
@@ -111,6 +111,7 @@ def main():
 
             train_losses.append(train_loss.item())
             val_losses.append(val_loss.item())
+            t.set_postfix({"train_nll": train_loss.item(), "val_nll": val_loss.item()})
 
         elapsed = time.time() - start_time
 
@@ -211,6 +212,17 @@ def main():
                 alpha=0.2,
             )
 
+            # Draw samples from the trained flow
+            with torch.no_grad():
+                flow_samples = model.sample(3000)
+            ax.scatter(
+                flow_samples[:, 0].cpu(),
+                flow_samples[:, 1].cpu(),
+                color="red",
+                s=1,
+                alpha=0.15,
+            )
+
             if row_idx == 0:
                 ax.set_title(
                     arch_labels.get(arch, arch), fontsize=13, pad=15, fontweight="bold"
@@ -233,6 +245,7 @@ def main():
                         f"Time: {entry['elapsed']:.2f}s",
                         f"Train: {entry['train_losses'][-1]:.4f}, Val: {entry['val_losses'][-1]:.4f}",
                         f"HD:{best['hidden_dim']} HL:{best['hidden_layers']} B:{best['num_bins']} LR:{best['lr']:.1e}",
+                        f"Samples: 3000",
                     ]
                 ),
                 color="white",

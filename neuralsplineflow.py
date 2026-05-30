@@ -207,14 +207,14 @@ def rational_quadratic_spline(
     return outputs, logabsdet
 
 
-def rqs_1d(x, w, h, d, B=3.0):
-    """1D Rational-Quadratic Spline transformation."""
+def rqs_1d(x, w, h, d, B=3.0, inverse=False):
+    """1D Rational-Quadratic Spline transformation (forward or inverse)."""
     return unconstrained_rational_quadratic_spline(
         inputs=x,
         unnormalized_widths=w,
         unnormalized_heights=h,
         unnormalized_derivatives=d,
-        inverse=False,
+        inverse=inverse,
         tails="linear",
         tail_bound=B,
         min_bin_width=DEFAULT_MIN_BIN_WIDTH,
@@ -265,15 +265,16 @@ class FlowLayer(nn.Module):
             if trans == "spline":
                 self.uncond_params.data[:, 2 * num_bins :].fill_(0.5413)
 
-    def apply_trans(self, x, params):
+    def apply_trans(self, x, params, inverse=False):
         if self.trans == "affine":
             s, t = params[:, 0], params[:, 1]
-            y = x * torch.exp(s) + t
-            return y, s  # log_det is simply s
+            if inverse:
+                return (x - t) * torch.exp(-s), -s
+            return x * torch.exp(s) + t, s  # log_det is s
         w = params[:, : self.num_bins]
         h = params[:, self.num_bins : 2 * self.num_bins]
         d = params[:, 2 * self.num_bins :]
-        return rqs_1d(x, w, h, d, B=self.B)
+        return rqs_1d(x, w, h, d, B=self.B, inverse=inverse)
 
     def forward(self, x):
         x_cond = x[:, self.cond_dim]
@@ -296,6 +297,25 @@ class FlowLayer(nn.Module):
         y[:, self.mod_dim] = y_mod
 
         return y, log_det_cond + log_det_mod
+
+    def inverse(self, y):
+        """Inverse transform: latent → data."""
+        y_cond = y[:, self.cond_dim]
+        y_mod = y[:, self.mod_dim]
+
+        if self.arch == "autoregressive":
+            params_cond = self.uncond_params.expand(y.shape[0], -1)
+            x_cond, log_det_cond = self.apply_trans(y_cond, params_cond, inverse=True)
+        else:
+            x_cond, log_det_cond = y_cond, torch.zeros_like(y_cond)
+
+        params_mod = self.nn(x_cond.unsqueeze(-1))
+        x_mod, log_det_mod = self.apply_trans(y_mod, params_mod, inverse=True)
+
+        x = torch.zeros_like(y)
+        x[:, self.cond_dim] = x_cond
+        x[:, self.mod_dim] = x_mod
+        return x, log_det_cond + log_det_mod
 
 
 class NormalizingFlow(nn.Module):
@@ -337,6 +357,16 @@ class NormalizingFlow(nn.Module):
         z, log_det = self.forward(x)
         log_prior = -0.5 * torch.sum(z**2, dim=-1) - np.log(2 * np.pi)
         return log_prior + log_det
+
+    def sample(self, num_samples):
+        """Draw samples from the trained flow: z ~ N(0,1) → invert layers."""
+        z = torch.randn(num_samples, 2, device=next(self.parameters()).device)
+        x = z
+        log_det = torch.zeros(num_samples, device=x.device)
+        for layer in reversed(self.layers):
+            x, ld = layer.inverse(x)
+            log_det += ld
+        return x
 
 
 # =====================================================================
